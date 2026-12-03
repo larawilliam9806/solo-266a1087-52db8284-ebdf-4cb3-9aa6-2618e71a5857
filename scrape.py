@@ -13,6 +13,7 @@ independently captures a fresh consistent snapshot.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import urllib.error
@@ -27,6 +28,14 @@ try:  # prometheus-client is a declared dependency; keep import defensive.
     HAVE_PROM_PARSER = True
 except Exception:  # pragma: no cover - only for stripped-down environments
     HAVE_PROM_PARSER = False
+
+# How many scrape records (successes and failures) the in-memory ledger keeps.
+HISTORY_LIMIT = 30
+
+# /metrics answers with X-Snapshot-Id: snap-<n>, where n is the store's
+# monotonic per-process snapshot counter.  It identifies the real sampling
+# order even when scrape responses arrive out of order.
+_SNAP_ID_RE = re.compile(r"^snap-(\d+)$")
 
 
 def parse_exposition(raw: str) -> dict[str, Any]:
@@ -80,8 +89,36 @@ def parse_exposition(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def snapshot_order_key(result: dict[str, Any]) -> tuple[int, float, int] | None:
+    """Ordering key for the *sampling order* of a successful scrape.
+
+    Responses of two concurrently running scrapes may complete in any order,
+    so result ``id`` (start order) and completion time cannot decide which
+    snapshot is newer.  The /metrics ``X-Snapshot-Id`` header (``snap-<n>``)
+    carries the store's monotonic snapshot counter and therefore reflects the
+    real sampling order; the snapshot timestamp and finally the scrape id are
+    only fallbacks for headers a non-conforming target might omit.
+
+    Returns ``None`` for failed scrapes, which never carry a snapshot.
+    """
+    if not result.get("ok"):
+        return None
+    snap_id = result.get("snapshot_id")
+    if isinstance(snap_id, str):
+        match = _SNAP_ID_RE.match(snap_id)
+        if match:
+            return (0, float(int(match.group(1))), 0)
+    parsed = result.get("parsed") or {}
+    ts = parsed.get("snapshot_timestamp")
+    if isinstance(ts, (int, float)):
+        return (1, float(ts), 0)
+    return (2, 0.0, int(result.get("id", 0)))
+
+
 def summarize_result(result: dict[str, Any]) -> dict[str, Any]:
     parsed = result.get("parsed") or {}
+    key = snapshot_order_key(result)
+    snapshot_seq = int(key[1]) if key is not None and key[0] == 0 else None
     return {
         "id": result["id"],
         "started_at": result["started_at"],
@@ -89,6 +126,7 @@ def summarize_result(result: dict[str, Any]) -> dict[str, Any]:
         "http_status": result.get("http_status"),
         "duration_ms": result.get("duration_ms"),
         "snapshot_id": result.get("snapshot_id"),
+        "snapshot_seq": snapshot_seq,
         "roster_generation": (
             parsed.get("roster_generation")
             if parsed.get("roster_generation") is not None
@@ -112,8 +150,23 @@ class ScrapeManager:
         self._stop = threading.Event()
         self._running = threading.Event()  # set => background loop may scrape
         self._seq = 0
-        self.results: deque[dict[str, Any]] = deque(maxlen=30)
-        self.latest: dict[str, Any] | None = None
+        # id -> full record (successes and failures).  Keyed storage makes
+        # detail lookups independent of out-of-order completion; the deque of
+        # ids enforces the HISTORY_LIMIT retention window.
+        self.results_by_id: dict[int, dict[str, Any]] = {}
+        self._result_ids: deque[int] = deque(maxlen=HISTORY_LIMIT)
+        # Most recently *completed* attempt of either kind (by completion
+        # order).  Failures show up here so the UI can explain why a scrape
+        # failed, but they never replace the last good snapshot.
+        self.latest_attempt: dict[str, Any] | None = None
+        # Newest *successful* snapshot according to the real /metrics sampling
+        # order (see snapshot_order_key), not response arrival order.  A late
+        # response carrying an older snapshot can never roll this backwards.
+        # The reference is retained even if the record later ages out of the
+        # 30-entry history window (e.g. many failures afterwards): the "latest"
+        # panel must keep showing the last good snapshot regardless of history.
+        self.latest_success: dict[str, Any] | None = None
+        self._latest_success_key: tuple[int, float, int] | None = None
 
     # ------------------------------------------------------------------ #
     # Control
@@ -148,11 +201,12 @@ class ScrapeManager:
 
     def status_locked(self) -> dict[str, Any]:
         thread_alive = self._thread is not None and self._thread.is_alive()
+        has_any_record = bool(self._result_ids)
         if thread_alive and self._running.is_set():
             state = "running"
         elif thread_alive:
             state = "paused"
-        elif self.latest is not None:
+        elif has_any_record:
             state = "paused"  # one-shot / never started loop, last capture kept
         else:
             state = "idle"
@@ -162,20 +216,31 @@ class ScrapeManager:
             "interval": self.interval,
             "timeout": self.timeout,
             "thread_alive": thread_alive,
-            "latest": self.latest,
-            "history": [summarize_result(r) for r in reversed(self.results)],
+            # Newest completed attempt, including failures (completion order).
+            "latest_attempt": self.latest_attempt,
+            # Newest successful snapshot by real /metrics sampling order.
+            "latest_success": self.latest_success,
+            # Backwards-compatible alias: the dashboard's "latest" column is
+            # the newest successful snapshot and must survive failures.
+            "latest": self.latest_success,
+            "history": self.history_summaries_locked(),
         }
 
     def get_result(self, result_id: int) -> dict[str, Any] | None:
         with self._lock:
-            for result in self.results:
-                if result["id"] == result_id:
-                    return result
-        return None
+            return self.results_by_id.get(result_id)
 
     def history_summaries(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [summarize_result(result) for result in reversed(self.results)]
+            return self.history_summaries_locked()
+
+    def history_summaries_locked(self) -> list[dict[str, Any]]:
+        # id order = start order, which is also the natural record numbering;
+        # newest first, independent of when each HTTP response arrived.
+        return [
+            summarize_result(self.results_by_id[rid])
+            for rid in sorted(self._result_ids, reverse=True)
+        ]
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -194,7 +259,9 @@ class ScrapeManager:
             try:
                 self.scrape_once()
             except Exception as exc:  # defensive: loop must survive
-                # scrape_once already records failures; this is a backstop.
+                # scrape_once already records ordinary failures; this is a
+                # backstop for anything escaping it.  It must not touch the
+                # last good snapshot either.
                 self._record_error(exc)
             if self._stop.wait(self.interval):
                 return
@@ -209,14 +276,57 @@ class ScrapeManager:
                 "ok": False,
                 "error": f"{type(exc).__name__}: {exc}",
             }
-            self.latest = result
-            self.results.append(result)
+            self._store_result_locked(result)
+
+    def _store_result_locked(self, result: dict[str, Any]) -> None:
+        """Book one finished attempt without ever rolling state backwards.
+
+        * Every attempt (success or failure) is appended to the numbered
+          history and becomes ``latest_attempt``.
+        * Only a successful snapshot whose /metrics sampling order is newer
+          than the current one replaces ``latest_success``; a late response
+          carrying an older snapshot is retained in history but cannot roll
+          the "latest" column back.
+        * Failed attempts never replace ``latest_success``, so the last good
+          snapshot stays viewable while the failure reason is still recorded.
+        """
+        rid = result["id"]
+        # Defensive: ids are allocated under the lock and are unique.
+        if rid not in self.results_by_id:
+            self._result_ids.append(rid)
+        self.results_by_id[rid] = result
+        # The id deque has maxlen=HISTORY_LIMIT: once it is full, each append
+        # silently drops the oldest id from the left.  Drop the matching record
+        # too so the detail store cannot grow without bound.
+        if len(self.results_by_id) > HISTORY_LIMIT:
+            kept = set(self._result_ids)
+            for old_id in list(self.results_by_id):
+                if old_id not in kept:
+                    del self.results_by_id[old_id]
+        self.latest_attempt = result
+
+        if result.get("ok"):
+            key = snapshot_order_key(result)
+            if key is not None and (
+                self._latest_success_key is None or key > self._latest_success_key
+            ):
+                self.latest_success = result
+                self._latest_success_key = key
 
     # ------------------------------------------------------------------ #
     # One real scrape
     # ------------------------------------------------------------------ #
 
     def scrape_once(self) -> dict[str, Any]:
+        """Perform one genuine HTTP GET of /metrics and book the attempt.
+
+        The network call itself runs outside the manager lock so concurrent
+        scrapes (manual vs background loop) can overlap; only id allocation
+        and the final bookkeeping are serialized.  Every attempt returns its
+        own result object, is filed under its own numeric id, and is recorded
+        exactly once.  Failures are recorded as failed attempts but never
+        overwrite the newest successful snapshot.
+        """
         with self._lock:
             self._seq += 1
             result_id = self._seq
@@ -253,13 +363,15 @@ class ScrapeManager:
                 raw=raw,
                 parsed=parsed,
             )
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except Exception as exc:
+            # URLError/OSError/ValueError cover connection refusals, timeouts,
+            # bad responses; catch broadly so an unexpected error still becomes
+            # a recorded failed attempt rather than a 500 on the caller.
             result.update(
                 duration_ms=round((time.monotonic() - started_monotonic) * 1000, 2),
                 error=f"{type(exc).__name__}: {exc}",
             )
 
         with self._lock:
-            self.latest = result
-            self.results.append(result)
+            self._store_result_locked(result)
         return result

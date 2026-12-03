@@ -8,6 +8,18 @@ const state = {
   draftEvents: [],
   viewingResultId: null, // when set, scrape viewer shows a history record
   lastScrapeState: null,
+  // Monotonic token for /api/scrape/status polling: a response arriving out
+  // of order (old request resolving after a newer one) must not overwrite the
+  // panel with stale data.
+  pollSeq: 0,
+  lastAppliedPollSeq: 0,
+  // Sampling order (X-Snapshot-Id -> snap-<n>) of the snapshot currently shown
+  // in the live "latest successful snapshot" panel.  Defense in depth so even
+  // an older payload that slips through the token guard cannot roll it back.
+  lastSnapshotSeq: null,
+  // Set when the user explicitly returns to the live view; the next status
+  // render must redraw even if the snapshot seq is unchanged.
+  forceLiveRender: false,
 };
 
 /* ----------------------------- helpers ----------------------------- */
@@ -74,6 +86,30 @@ function hideFeedback(el) {
   el.hidden = true;
   el.textContent = "";
   el.className = "feedback";
+}
+
+/* --------------------- scrape snapshot ordering --------------------- */
+
+// The server stamps every /metrics response with X-Snapshot-Id "snap-<n>",
+// where n is its monotonic per-process snapshot counter.  It reflects the real
+// sampling order even when scrape responses (or our status polls) complete out
+// of order.  The status summary forwards it as `snapshot_seq`; fall back to
+// parsing snapshot_id, then to the scrape record id as a last resort.
+function snapshotSeqOf(result) {
+  if (!result || !result.ok) return null;
+  if (Number.isFinite(result.snapshot_seq)) return Number(result.snapshot_seq);
+  const m = /^snap-(\d+)$/.exec(result.snapshot_id || "");
+  if (m) return Number(m[1]);
+  // Non-conforming target without an X-Snapshot-Id: the record id is still a
+  // monotonic per-attempt token (timestamp scales are not mixed in here).
+  return Number.isFinite(Number(result.id)) ? Number(result.id) : null;
+}
+
+function isNewerSnapshot(candidate, currentSeq) {
+  const seq = snapshotSeqOf(candidate);
+  if (seq === null) return false;
+  if (currentSeq === null) return true;
+  return seq > currentSeq;
 }
 
 /* ----------------------------- state panel ----------------------------- */
@@ -336,6 +372,24 @@ $("roster-submit").addEventListener("click", async () => {
 
 /* ----------------------------- scrape panel ----------------------------- */
 
+function renderFailureBanner(st) {
+  const banner = $("scrape-failure");
+  const attempt = st.latest_attempt;
+  // Only show when the most recently completed attempt failed.  Successful
+  // scrapes clear it; the last good snapshot stays rendered underneath.
+  if (attempt && !attempt.ok) {
+    banner.hidden = false;
+    banner.innerHTML =
+      `<strong>抓取 #${escapeHtml(String(attempt.id))} 失败（最新一次尝试）</strong><br>` +
+      `时间：${escapeHtml(attempt.started_at || "")}　目标：${escapeHtml(attempt.url || "")}<br>` +
+      `原因：<span style="color:var(--danger)">${escapeHtml(attempt.error || "未知错误")}</span><br>` +
+      `下方仍展示最近一次成功快照；失败详情也可在下方抓取记录中按编号查看。`;
+  } else {
+    banner.hidden = true;
+    banner.textContent = "";
+  }
+}
+
 function renderScrapeState(st) {
   state.lastScrapeState = st.state;
   const dot = $("scrape-state").querySelector(".dot");
@@ -352,10 +406,22 @@ function renderScrapeState(st) {
   $("scrape-pause").disabled = st.state === "idle";
 
   renderHistory(st.history || []);
+  renderFailureBanner(st);
 
   if (state.viewingResultId !== null) return; // a history record is being viewed
-  if (st.latest) renderScrapeResult(st.latest, { live: true });
-  else {
+
+  // The live panel shows the newest SUCCESSFUL snapshot in real /metrics
+  // sampling order.  Failed attempts never replace it, and an out-of-order
+  // payload carrying an older snapshot cannot roll it backwards.
+  const latest = st.latest_success || st.latest || null;
+  if (latest && latest.ok) {
+    if (state.forceLiveRender || isNewerSnapshot(latest, state.lastSnapshotSeq)) {
+      state.forceLiveRender = false;
+      state.lastSnapshotSeq = snapshotSeqOf(latest);
+      renderScrapeResult(latest, { live: true });
+    }
+  } else if (state.lastSnapshotSeq === null) {
+    state.forceLiveRender = false;
     $("scrape-meta").textContent = "尚未抓取。点击「立即抓取一次」或「发起抓取」。";
     $("scrape-routes").innerHTML = "";
     $("scrape-raw").hidden = true;
@@ -404,7 +470,7 @@ function renderScrapeResult(result, options = {}) {
     return;
   }
   meta.innerHTML =
-    `<strong>${options.live ? "最新抓取" : "历史快照"} #${result.id}</strong> · ` +
+    `<strong>${options.live ? "最新成功快照" : "历史快照"} #${result.id}</strong> · ` +
     `${escapeHtml(result.started_at)}<br>` +
     `真实 HTTP ${result.http_status} · 耗时 ${result.duration_ms} ms · ` +
     `快照 ${escapeHtml(result.snapshot_id || "?")} · 名单代次 ` +
@@ -451,6 +517,7 @@ $("scrape-toggle-raw").addEventListener("click", () => {
 
 $("scrape-back-latest").addEventListener("click", async () => {
   state.viewingResultId = null;
+  state.forceLiveRender = true;
   await refreshScrapeStatus();
 });
 
@@ -473,9 +540,15 @@ $("scrape-history-list").addEventListener("click", async (e) => {
 });
 
 async function refreshScrapeStatus() {
+  // Tag each poll; if an older request resolves after a newer one (network
+  // jitter, overlapping 2s timers), its payload is discarded entirely so the
+  // page can never be rolled back by a late response.
+  const pollToken = ++state.pollSeq;
   try {
     const { data } = await api("/api/scrape/status");
+    if (pollToken < state.lastAppliedPollSeq) return; // stale, late response
     if (data && data.ok) {
+      state.lastAppliedPollSeq = pollToken;
       state.lastHistory = data.history || [];
       renderScrapeState(data);
     }
@@ -490,6 +563,7 @@ $("scrape-start").addEventListener("click", async () => {
   });
   if (status === 200 && data.ok) {
     state.viewingResultId = null;
+    state.forceLiveRender = true;
     showFeedback($("scrape-feedback"), "info", `已发起循环抓取，间隔 ${data.interval} 秒；可随时暂停。`);
     setTimeout(hideFeedback, 4000, $("scrape-feedback"));
     refreshScrapeStatus();
@@ -516,9 +590,21 @@ $("scrape-once").addEventListener("click", async () => {
     const { status, data } = await api("/api/scrape/once", { method: "POST" });
     if (status === 200 && data.ok && data.result.ok) {
       state.viewingResultId = null;
+      // A just-completed manual scrape is the freshest sample the server has.
+      state.lastSnapshotSeq = snapshotSeqOf(data.result);
       renderScrapeResult(data.result, { live: true });
       refreshScrapeStatus();
       toast("已完成一次真实抓取");
+    } else if (status === 200 && data.ok && data.result && !data.result.ok) {
+      // Real HTTP attempt that failed: keep the last good snapshot on screen
+      // and surface the reason; the attempt is also in the numbered history.
+      state.viewingResultId = null;
+      showFeedback(
+        $("scrape-feedback"),
+        "err",
+        `抓取失败（#${data.result.id}）：${data.result.error || "未知错误"}。最近一次成功快照仍保留在下方。`
+      );
+      refreshScrapeStatus();
     } else {
       const err = data?.result?.error || data.error || `HTTP ${status}`;
       showFeedback($("scrape-feedback"), "err", `抓取失败：${err}`);
